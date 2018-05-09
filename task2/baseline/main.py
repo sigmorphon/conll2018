@@ -2,53 +2,48 @@ from sys import argv, stdout
 from random import random, seed, shuffle
 from functools import wraps
 
+import argparse
+
 sysargv = [a for a in argv]
 import dynet as dy
 seed(0)
 
 from data import read_dataset, UNK, EOS, NONE, WF, LEMMA, MSD
 
-LSTM_NUM_OF_LAYERS = 1
-EMBEDDINGS_SIZE = 100
-STATE_SIZE = 100
-ATTENTION_SIZE = 100
 WFDROPOUT=0.1
 LSTMDROPOUT=0.3
-# Every epoch, we train on a subset of examples from the train set,
-# namely, 30% of them randomly sampled.
-SAMPLETRAIN=0.3
 
 
 def iscandidatemsd(msd):
     """ We only consider nouns, verbs and adjectives. """
     return msd.split(';')[0] in ['N','V','ADJ']
 
-def init_model(wf2id,lemma2id,char2id,msd2id):
+def init_model(args, wf2id, lemma2id, char2id, msd2id):
     global model, enc_fwd_lstm, enc_bwd_lstm, dec_lstm, character_lookup,\
     word_lookup, lemma_lookup, msd_lookup, attention_w1, attention_w2, \
     attention_v, decoder_w, decoder_b, output_lookup
 
     model = dy.Model()
 
-    enc_fwd_lstm = dy.LSTMBuilder(LSTM_NUM_OF_LAYERS, 8*EMBEDDINGS_SIZE, STATE_SIZE, model)
-    enc_bwd_lstm = dy.LSTMBuilder(LSTM_NUM_OF_LAYERS, 8*EMBEDDINGS_SIZE, STATE_SIZE, model)
+    enc_fwd_lstm = dy.LSTMBuilder(args.lstm_layers, 8*args.emb_dim, args.hidden_dim, model)
+    enc_bwd_lstm = dy.LSTMBuilder(args.lstm_layers, 8*args.emb_dim, args.hidden_dim, model)
 
-    dec_lstm = dy.LSTMBuilder(LSTM_NUM_OF_LAYERS, STATE_SIZE*2+EMBEDDINGS_SIZE, STATE_SIZE, model)
+    dec_lstm = dy.LSTMBuilder(args.lstm_layers, args.hidden_dim*2+args.emb_dim, args.hidden_dim, model)
 
-    character_lookup = model.add_lookup_parameters((len(char2id), EMBEDDINGS_SIZE))
-    word_lookup = model.add_lookup_parameters((len(wf2id), EMBEDDINGS_SIZE))
-    lemma_lookup = model.add_lookup_parameters((len(lemma2id), EMBEDDINGS_SIZE))
-    msd_lookup = model.add_lookup_parameters((len(msd2id), EMBEDDINGS_SIZE))
+    character_lookup = model.add_lookup_parameters((len(char2id), args.emb_dim))
+    word_lookup = model.add_lookup_parameters((len(wf2id), args.emb_dim))
+    lemma_lookup = model.add_lookup_parameters((len(lemma2id), args.emb_dim))
+    msd_lookup = model.add_lookup_parameters((len(msd2id), args.emb_dim))
 
-    attention_w1 = model.add_parameters( (ATTENTION_SIZE, STATE_SIZE*2))
-    attention_w2 = model.add_parameters( (ATTENTION_SIZE, STATE_SIZE*LSTM_NUM_OF_LAYERS*2))
-    attention_v = model.add_parameters( (1, ATTENTION_SIZE))
-    decoder_w = model.add_parameters( (len(char2id), STATE_SIZE))
+    attention_w1 = model.add_parameters( (args.attention_dim, args.hidden_dim*2))
+    attention_w2 = model.add_parameters( (args.attention_dim, args.hidden_dim*args.lstm_layers*2))
+    attention_v = model.add_parameters( (1, args.attention_dim))
+    decoder_w = model.add_parameters( (len(char2id), args.hidden_dim))
     decoder_b = model.add_parameters( (len(char2id)))
-    output_lookup = model.add_lookup_parameters((len(char2id), EMBEDDINGS_SIZE))
+    output_lookup = model.add_lookup_parameters((len(char2id), args.emb_dim))
 
 
-def embed(lemma,context):
+def embed(lemma, context, char2id):
     """ Get word embedding and character based embedding for the input
         lemma. Concatenate the embeddings with a context representation. """
     lemma = [EOS] + list(lemma) + [EOS]
@@ -99,7 +94,7 @@ def attend(input_mat, state, w1dt):
     return context
 
 
-def decode(vectors, output):
+def decode(args, vectors, output, char2id):
     output = [EOS] + list(output) + [EOS]
     output = [char2id[c] for c in output]
     w = dy.parameter(decoder_w)
@@ -109,7 +104,7 @@ def decode(vectors, output):
     w1dt = None
 
     last_output_embeddings = output_lookup[char2id[EOS]]
-    s = dec_lstm.initial_state().add_input(dy.concatenate([dy.vecInput(STATE_SIZE*2), last_output_embeddings]))
+    s = dec_lstm.initial_state().add_input(dy.concatenate([dy.vecInput(args.hidden_dim*2), last_output_embeddings]))
     loss = []
 
     for char in output:
@@ -125,10 +120,10 @@ def decode(vectors, output):
     return loss
 
 
-def generate(i, s, id2char):
+def generate(args, i, s, id2char, wf2id, lemma2id, msd2id, char2id):
     """ Generate a word form for the lemma at position i in sentence s. """
-    context = get_context(i,s)
-    embedded = embed(s[i][LEMMA],context)
+    context = get_context(i, s, wf2id, lemma2id, msd2id)
+    embedded = embed(s[i][LEMMA],context, char2id)
     encoded = encode(embedded)
 
     in_seq = s[i][LEMMA]
@@ -140,7 +135,7 @@ def generate(i, s, id2char):
 
     last_output_embeddings = output_lookup[char2id[EOS]]
     s = dec_lstm.initial_state().add_input(dy.concatenate(
-            [dy.vecInput(STATE_SIZE * 2), last_output_embeddings]))
+            [dy.vecInput(args.hidden_dim * 2), last_output_embeddings]))
 
     out = ''
     count_EOS = 0
@@ -162,7 +157,7 @@ def generate(i, s, id2char):
         out += id2char[next_char]
     return out
 
-def dropitem(item,item2id,training):
+def dropitem(item, item2id, training):
     return item2id[UNK if not item in item2id 
                    or training and random() < WFDROPOUT else
                    item]
@@ -175,7 +170,7 @@ def embed_context(prevword,prevlemma,prevmsd,lemma,
                            msd_lookup[prevmsd],msd_lookup[nextmsd],
                            lemma_lookup[lemma]])
 
-def get_context(i,s,training=0):
+def get_context(i, s, wf2id, lemma2id, msd2id, training=0):
     """ Embed context words, lemmas and MSDs. 
     
         The context of a lemma consists of the previous and following
@@ -201,16 +196,16 @@ def get_context(i,s,training=0):
     return embed_context(prevword,prevlemma,prevmsd,lemma,
                          nextword,nextlemma,nextmsd)
 
-def get_loss(i, s):
+def get_loss(args, i, s, wf2id, lemma2id, msd2id, char2id):
     dy.renew_cg()  
     enc_fwd_lstm.set_dropout(LSTMDROPOUT)
     enc_bwd_lstm.set_dropout(LSTMDROPOUT)
     dec_lstm.set_dropout(LSTMDROPOUT)
 
-    context = get_context(i,s,training=1)
-    embedded = embed(s[i][LEMMA], context)
+    context = get_context(i, s, wf2id, lemma2id, msd2id, training=1)
+    embedded = embed(s[i][LEMMA], context, char2id)
     encoded = encode(embedded)
-    loss =  decode(encoded, s[i][WF])
+    loss =  decode(args, encoded, s[i][WF], char2id)
 
     enc_fwd_lstm.set_dropout(0)
     enc_bwd_lstm.set_dropout(0)
@@ -251,7 +246,7 @@ def levenshtein(s, t, inscost = 1.0, delcost = 1.0, substcost = 1.0):
     answer = lrec('', '', s, t, 0)
     return answer[0],answer[1],answer[4]
     
-def eval(devdata,id2char,generating=1,outf=None):
+def eval(args, devdata, id2char, wf2id, lemma2id, msd2id, char2id, generating=1, outf=None):
     input, gold = devdata
     corr = 0.0
     lev=0.0
@@ -261,10 +256,10 @@ def eval(devdata,id2char,generating=1,outf=None):
             wf, lemma, msd = fields            
             if msd == NONE and lemma != NONE:
                 if generating:
-                    wf = generate(i,s,id2char)
+                    wf = generate(args, i, s, id2char, wf2id, lemma2id, msd2id, char2id)
                 if wf == gold[n][i][WF]:
                     corr += 1
-                lev += levenshtein(wf,gold[n][i][WF])[2]
+                lev += levenshtein(wf, gold[n][i][WF])[2]
                 tot += 1
             if outf:
                 outf.write('%s\n' % '\t'.join([wf,lemma,msd]))
@@ -272,9 +267,9 @@ def eval(devdata,id2char,generating=1,outf=None):
             outf.write('\n')
     return (0,0) if tot == 0 else (corr / tot, lev/tot)
 
-def train(traindata,devdata,wf2id,lemma2id,char2id,id2char,msd2id,epochs=20):
+def train(args, traindata, devdata, wf2id, lemma2id, char2id, id2char, msd2id):
     trainer = dy.AdamTrainer(model)
-    for epoch in range(epochs):
+    for epoch in range(args.epochs):
         print("EPOCH %u" % (epoch + 1))
         shuffle(traindata)
         total_loss = 0
@@ -284,8 +279,8 @@ def train(traindata,devdata,wf2id,lemma2id,char2id,id2char,msd2id,epochs=20):
                 stdout.write("Example %u of %u\r" % 
                              (n+1,len(traindata)))
                 if (iscandidatemsd(msd) or (msd == NONE and lemma != NONE))\
-                   and random() < SAMPLETRAIN:
-                    loss = get_loss(i, s)
+                   and random() < args.sample_train:
+                    loss = get_loss(args, i, s, wf2id, lemma2id, msd2id, char2id)
                     loss_value = loss.value()
                     loss.backward()
                     trainer.update()
@@ -295,27 +290,57 @@ def train(traindata,devdata,wf2id,lemma2id,char2id,id2char,msd2id,epochs=20):
         for s in traindata[:5]:
             for i,fields in enumerate(s):
                 wf, lemma, msd = fields
-                if (iscandidatemsd(msd) or (msd == NONE and lemma != NONE))\
-                   and random() < SAMPLETRAIN:
+                if (iscandidatemsd(msd) or (msd == NONE and lemma != NONE)):
                     print("INPUT:", s[i][LEMMA], "OUTPUT:",
-                          generate(i,s,id2char),
+                          generate(args, i, s, id2char, wf2id, lemma2id, msd2id, char2id),
                           "GOLD:",wf)
                     break
 
-        devacc, devlev = eval(devdata,id2char)
+        devacc, devlev = eval(args, devdata, id2char, wf2id, lemma2id, msd2id, char2id)
         print("Development set accuracy: %.2f" % (100*devacc))
         print("Development set avg. Levenshtein distance: %.2f" % devlev)
         print()
 
-
-if __name__=='__main__':
-    traindata, wf2id, lemma2id, char2id, msd2id = read_dataset(sysargv[1])
-    devinputdata, _, _, _, _ = read_dataset(sysargv[2])
-    devgolddata, _, _, _, _ = read_dataset(sysargv[3])
+def main(args):
+    traindata, wf2id, lemma2id, char2id, msd2id = read_dataset(args.train_data)
+    devinputdata, _, _, _, _ = read_dataset(args.eval_data)
+    devgolddata, _, _, _, _ = read_dataset(args.gold_data)
 
     id2char = {id:char for char,id in char2id.items()}
-    init_model(wf2id,lemma2id,char2id,msd2id)
-    train(traindata,[devinputdata,devgolddata],
-          wf2id,lemma2id,char2id,id2char,msd2id,20)    
-    eval([devinputdata,devgolddata],id2char,generating=1,
-         outf=open("%s-out" % sysargv[2],"w"))
+    init_model(args, wf2id, lemma2id, char2id, msd2id)
+    train(args, traindata, [devinputdata, devgolddata],
+          wf2id, lemma2id, char2id, id2char, msd2id)
+    eval(args, [devinputdata, devgolddata], id2char, wf2id, lemma2id, 
+         msd2id, char2id, generating=1,
+         outf=open("%s-out.deleteme" % sysargv[2],"w"))
+
+
+if __name__=='__main__':
+    parser = argparse.ArgumentParser()
+
+    # Data related arguments.
+    parser.add_argument('-td', '--train-data', default='traindata',
+                        help='the directory of the training data')
+    parser.add_argument('-ed', '--eval-data', default='evaldata',
+                        help='the directory of the eval data')
+    parser.add_argument('-gd', '--gold-data', default='golddata',
+                        help='the directory of the gold data for evaluation')
+
+    # Architecture related arguments.
+    parser.add_argument('--lstm-layers', default=1, type=int,
+                        help='# layers per LSTM')
+    parser.add_argument('--emb-dim', default=100, type=int,
+                        help='size of the embeddings')
+    parser.add_argument('--hidden-dim', default=100, type=int,
+                        help='size of the hidden states')
+    parser.add_argument('--attention-dim', default=100, type=int,
+                        help='size of the attention mechanism')
+    
+    # Training related arguments.
+    parser.add_argument('--epochs', default=20, type=int,
+                        help='# epochs for training')
+    parser.add_argument('--sample-train', default=0.3, type=float,
+                        help='probability with which forms are sampled for training per epoch')
+
+    args = parser.parse_args()
+    main(args)
